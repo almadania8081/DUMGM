@@ -1292,11 +1292,17 @@
 
       const STUDENT_PORTAL_URL = 'https://dumgm.vercel.app/student-portal';
 
+      // নিরাপত্তা নোট: এই HTML ফাইলে কোনো ডাটাবেজ URL, anon key বা service key রাখা হয়নি।
+      // এটি অন্য যেকোনো ওয়েবসাইটে কপি করে হোস্ট করলে নিচের পাবলিক API সার্ভারের মাধ্যমে নিরাপদে কাজ করবে।
+      // প্রয়োজনে আপনার নিজস্ব মূল সার্ভার ডোমেইনটি ERP_API_BASE_URL বা API_FALLBACK_URLS-এ আপডেট করুন।
       const VERIFY_SYSTEM_CONFIG = {
-        ERP_API_BASE_URL: '', // চাইলে মূল সার্ভার URL দিন (যেমন: 'https://your-app.run.app'), খালি থাকলে স্বয়ংক্রিয়ভাবে একই ডোমেইন ও ক্লাউড ডাটাবেজ ব্যবহার করবে
-        API_FALLBACK_URLS: [],
-        SUPABASE_URL: 'https://fhgnqvyibgobdswqrgpe.supabase.co',
-        SUPABASE_ANON_KEY: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImZoZ25xdnlpYmdvYmRzd3FyZ3BlIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTI0NjAzMzMsImV4cCI6MjEwODAzNjMzM30.EMPgvqFKx3UUDFcTbhgzw4AE04QuFukIiQchf2wFK6I'
+        ERP_API_BASE_URL: '', // একই সার্ভারে হোস্ট করা থাকলে খালি রাখুন (স্বয়ংক্রিয়ভাবে same-origin /api ব্যবহার করবে)
+        API_FALLBACK_URLS: [
+          'https://dumgm.vercel.app'
+        ],
+        META_CACHE_TTL_MS: 10 * 60 * 1000, // ১০ মিনিট মেটা ক্যাশ (ডাটাবেজের চাপ কমাতে)
+        REQUEST_TIMEOUT_MS: 8000,
+        MIN_REG_CHARS: 1
       };
 
       const promoBackdrop = document.getElementById('promoBackdrop');
@@ -1378,10 +1384,30 @@
         return norm;
       }
 
+      function sanitizeSafeImageUrl(rawUrl) {
+        const clean = String(rawUrl || '').trim();
+        if (!clean) return '';
+        if (clean.startsWith('/') && !clean.startsWith('//')) return clean;
+        try {
+          const parsed = new URL(clean, window.location.href);
+          if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+            return parsed.href;
+          }
+        } catch {}
+        return '';
+      }
+
       function normalizeApiOrigin(raw) {
         const clean = String(raw || '').trim();
         if (!clean || !/^https?:\/\/.+/i.test(clean)) return '';
-        return clean.replace(/\/+$/, '').replace(/\/api$/i, '');
+        try {
+          const parsed = new URL(clean);
+          if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
+          if (parsed.protocol === 'http:' && !/^(localhost|127\.0\.0\.1)$/i.test(parsed.hostname)) return '';
+          return parsed.origin.replace(/\/+$/, '');
+        } catch {
+          return '';
+        }
       }
 
       function getCandidateApiBases() {
@@ -1396,27 +1422,18 @@
           }
         };
 
-        try {
-          const apiParam = params.get('api') || params.get('apiBase') || params.get('server') || '';
-          if (apiParam) push(apiParam);
-        } catch {}
-
+        // 1. Explicitly configured primary server URL (if set)
         if (VERIFY_SYSTEM_CONFIG.ERP_API_BASE_URL) {
           push(VERIFY_SYSTEM_CONFIG.ERP_API_BASE_URL);
         }
 
+        // 2. Same-origin API (when verify.html is served by the main app / Vercel / Netlify functions)
         const isHttpOrigin = typeof window !== 'undefined' && /^https?:$/i.test(window.location.protocol);
         if (isHttpOrigin) {
           push('');
         }
 
-        try {
-          if (typeof window !== 'undefined' && window.localStorage) {
-            const stored = window.localStorage.getItem('madrasah_api_base_url');
-            if (stored) push(stored);
-          }
-        } catch {}
-
+        // 3. Trusted fallback backend origins (used automatically when copied to a separate static host)
         const currentOrigin = isHttpOrigin ? String(window.location.origin || '').replace(/\/+$/, '') : '';
         (VERIFY_SYSTEM_CONFIG.API_FALLBACK_URLS || []).forEach((u) => {
           const norm = normalizeApiOrigin(u);
@@ -1426,12 +1443,12 @@
         return list;
       }
 
-      let resolvedVerifyTransport = null; // { mode: 'api', baseUrl: '' | 'https://...' } | { mode: 'supabase' }
-      const localLookupSessionStore = new Map();
-      const localVerifyFailureStore = new Map();
+      let resolvedApiBase = null; // null = not resolved yet, '' = same-origin, 'https://...' = remote API base
+      let lastVerifiedLookupKey = '';
+      let lastVerifiedLookupData = null;
 
       async function fetchWithTimeout(url, options, timeoutMs) {
-        const ms = timeoutMs || 6500;
+        const ms = timeoutMs || VERIFY_SYSTEM_CONFIG.REQUEST_TIMEOUT_MS || 8000;
         if (typeof AbortController !== 'undefined') {
           const ctrl = new AbortController();
           const timer = setTimeout(() => { try { ctrl.abort(); } catch {} }, ms);
@@ -1462,11 +1479,17 @@
             return { okJson: validMeta, data: validMeta ? data : null, backendUnavailable: !validMeta };
           }
           if (expectedAction === 'lookup') {
-            const validLookup = ('found' in data) || (res.status === 400 && data.success === false && typeof data.error === 'string');
+            const validLookup =
+              ('found' in data) ||
+              ((res.status === 400 || res.status === 429) && data.success === false && typeof data.error === 'string');
             return { okJson: validLookup, data: validLookup ? data : null, backendUnavailable: !validLookup };
           }
           if (expectedAction === 'profile') {
-            const validProfile = ('verified' in data) || ((res.status === 400 || res.status === 401 || res.status === 429) && data.success === false && typeof data.error === 'string');
+            const validProfile =
+              ('verified' in data) ||
+              ((res.status === 400 || res.status === 401 || res.status === 403 || res.status === 429) &&
+                data.success === false &&
+                typeof data.error === 'string');
             return { okJson: validProfile, data: validProfile ? data : null, backendUnavailable: !validProfile };
           }
           return { okJson: true, data, backendUnavailable: false };
@@ -1475,633 +1498,55 @@
         }
       }
 
-      function getSupabaseRestHeaders(includeJsonContentType) {
-        const key = String(VERIFY_SYSTEM_CONFIG.SUPABASE_ANON_KEY || '').trim();
-        const hdrs = {
-          'apikey': key
-        };
-        if (!key.startsWith('sb_publishable_') && !key.startsWith('sb_secret_')) {
-          hdrs['Authorization'] = 'Bearer ' + key;
-        }
-        if (includeJsonContentType) {
-          hdrs['Content-Type'] = 'application/json';
-        }
-        return hdrs;
-      }
-
-      const rpcUnsupportedMap = {};
-
-      async function supabaseRpcCall(fnName, args) {
-        if (rpcUnsupportedMap[fnName]) return null;
-        try {
-          const url = VERIFY_SYSTEM_CONFIG.SUPABASE_URL.replace(/\/+$/, '') + '/rest/v1/rpc/' + encodeURIComponent(fnName);
-          const res = await fetchWithTimeout(url, {
-            method: 'POST',
-            headers: getSupabaseRestHeaders(true),
-            credentials: 'omit',
-            body: JSON.stringify(args || {})
-          }, 6000);
-          if (res.status === 404) {
-            rpcUnsupportedMap[fnName] = true;
-            return null;
-          }
-          if (!res.ok) return null;
-          const parsed = await parseSafeJsonPayload(res, null);
-          return parsed.okJson ? parsed.data : null;
-        } catch {
-          return null;
-        }
-      }
-
-      async function supabaseGetResult(restPath) {
-        try {
-          const url = VERIFY_SYSTEM_CONFIG.SUPABASE_URL.replace(/\/+$/, '') + '/rest/v1/' + restPath;
-          const res = await fetchWithTimeout(url, {
-            method: 'GET',
-            headers: getSupabaseRestHeaders(false),
-            credentials: 'omit'
-          }, 7500);
-          if (!res.ok) {
-            return { ok: false, status: res.status, data: null };
-          }
-          const parsed = await parseSafeJsonPayload(res, null);
-          return { ok: parsed.okJson, status: res.status, data: parsed.okJson ? parsed.data : null };
-        } catch {
-          return { ok: false, status: 0, data: null };
-        }
-      }
-
-      async function supabaseGetJson(restPath) {
-        const r = await supabaseGetResult(restPath);
-        return r.ok ? r.data : null;
-      }
-
-      function getCanonicalAcademicYearClient(raw) {
-        if (!raw) return '';
-        const str = String(raw || '').trim();
-        if (!str) return '';
-        const s = bnToEnNumber(str);
-        if (s.includes('1447')) return '১৪৪৭-৪৮ হিজরী/২০২৬-২৭ ঈসায়ী';
-        if (s.includes('1446')) return '১৪৪৬-৪৭ হিজরী/২০২৫-২৬ ঈসায়ী';
-        if (s.includes('1448')) return '১৪৪৮-৪৯ হিজরী/২০২৭-২৮ ঈসায়ী';
-        if (s.includes('1445')) return '১৪৪৫-৪৬ হিজরী/২০২৪-২৫ ঈসায়ী';
-        if (s.includes('1444')) return '১৪৪৪-৪৫ হিজরী/২০২৩-২৪ ঈসায়ী';
-        const gMatch = s.match(/\b(202\d)\b/);
-        if (gMatch) {
-          const yr = gMatch[1];
-          if (yr === '2026') return '১৪৪৭-৪৮ হিজরী/২০২৬-২৭ ঈসায়ী';
-          if (yr === '2025') return '১৪৪৬-৪৭ হিজরী/২০২৫-২৬ ঈসায়ী';
-          if (yr === '2027') return '১৪৪৮-৪৯ হিজরী/২০২৭-২৮ ঈসায়ী';
-          if (yr === '2024') return '১৪৪৫-৪৬ হিজরী/২০২৪-২৫ ঈসায়ী';
-          if (yr === '2023') return '১৪৪৪-৪৫ হিজরী/২০২৩-২৪ ঈসায়ী';
-        }
-        return str;
-      }
-
-      function extractStudentYearClient(row) {
-        if (!row) return '';
-        const extra = row.additional_fields && typeof row.additional_fields === 'object' ? row.additional_fields : {};
-        return String(
-          row.academic_year_title ||
-          row.academic_year ||
-          extra['শিক্ষাবর্ষ'] ||
-          extra.academicYear ||
-          extra.academicYearLabel ||
-          ''
-        ).trim();
-      }
-
-      function isStudentInYearClient(row, targetYear) {
-        const cleanTarget = String(targetYear || '').trim();
-        if (!cleanTarget || cleanTarget === 'ALL') return true;
-        if (!row) return false;
-        const targetCanon = getCanonicalAcademicYearClient(cleanTarget);
-        const rawYr = extractStudentYearClient(row);
-        if (rawYr) {
-          const rowCanon = getCanonicalAcademicYearClient(rawYr);
-          if (rowCanon && targetCanon) return rowCanon === targetCanon;
-          return rawYr === cleanTarget;
-        }
-        return targetCanon === '১৪৪৭-৪৮ হিজরী/২০২৬-২৭ ঈসায়ী' && row.is_deleted !== true;
-      }
-
-      function normalizeBdPhone11Client(raw) {
-        const d = bnToEnNumber(String(raw || '')).replace(/\D/g, '');
-        if (!d) return '';
-        if (d.length === 11 && /^01[3-9]\d{8}$/.test(d)) return d;
-        if (d.length === 10 && /^1[3-9]\d{8}$/.test(d)) return '0' + d;
-        if (d.length === 13 && /^8801[3-9]\d{8}$/.test(d)) return d.slice(2);
-        if (d.length === 15 && /^008801[3-9]\d{8}$/.test(d)) return d.slice(4);
-        return '';
-      }
-
-      function maskPhonePrefixClient(rawPhone) {
-        const d = bnToEnNumber(String(rawPhone || '')).replace(/\D/g, '');
-        if (!d || d.length < 6) return '';
-        let bd11 = d;
-        if (d.length === 10 && /^1[3-9]\d{8}$/.test(d)) bd11 = '0' + d;
-        else if (d.length === 13 && /^8801[3-9]\d{8}$/.test(d)) bd11 = d.slice(2);
-        else if (d.length === 15 && /^008801[3-9]\d{8}$/.test(d)) bd11 = d.slice(4);
-        if (bd11.length === 11) {
-          return bd11.slice(0, 3) + '••••' + bd11.slice(7, 9);
-        }
-        const head = d.slice(0, 3);
-        const tailBeforeLast2 = d.slice(-4, -2);
-        const maskCount = Math.max(2, d.length - 7);
-        return head + '•'.repeat(maskCount) + tailBeforeLast2;
-      }
-
-      function collectStudentPhonesClient(s) {
-        if (!s) return [];
-        const extra = s.additional_fields && typeof s.additional_fields === 'object' ? s.additional_fields : {};
-        const gInfo = s.guardian_info && typeof s.guardian_info === 'object' ? s.guardian_info : {};
-        return [
-          s.guardian_phone, gInfo.guardian_phone, gInfo.guardianMobile, gInfo.phone, gInfo.mobile,
-          s['অভিভাবকের মোবাইল'], extra['অভিভাবকের মোবাইল'], extra.guardian_phone, extra.guardianMobile,
-          s.phone_father_brother, s['মোবাইল (বাবা/ভাই)'], extra['মোবাইল (বাবা/ভাই)'], extra['পিতার মোবাইল'], extra.fatherMobile, gInfo.fatherMobile,
-          s.phone_mother, s['মোবাইল (মা)'], extra['মোবাইল (মা)'], extra['মাতার মোবাইল'], extra.motherMobile, gInfo.motherMobile,
-          s.alt_phone, gInfo.alt_phone, s['২য় মোবাইল'], extra['২য় মোবাইল'], extra['দ্বিতীয় মোবাইল'], extra.altMobile,
-          s.mobile, extra.mobile, extra.mobile_no, s.phone, extra.phone, extra.contact_no
-        ];
-      }
-
-      function extractPhoneDetailsClient(row) {
-        const candidates = collectStudentPhonesClient(row);
-        const validList = [];
-        const seenDigits = new Set();
-        const last2Set = new Set();
-        candidates.forEach((c) => {
-          const bd11 = normalizeBdPhone11Client(c);
-          if (bd11 && bd11.length === 11) {
-            if (!seenDigits.has(bd11)) {
-              seenDigits.add(bd11);
-              validList.push(bd11);
-            }
-            last2Set.add(bd11.slice(-2));
-          } else {
-            const digits = bnToEnNumber(String(c || '')).replace(/\D/g, '');
-            if (digits.length >= 6 && !/^(\d)\1+$/.test(digits)) {
-              if (!seenDigits.has(digits)) {
-                seenDigits.add(digits);
-                validList.push(digits);
-              }
-              last2Set.add(digits.slice(-2));
-            }
-          }
-        });
-        const prefixes = [];
-        const pSeen = new Set();
-        validList.forEach((p) => {
-          const pref = maskPhonePrefixClient(p);
-          if (pref && !pSeen.has(pref)) {
-            pSeen.add(pref);
-            prefixes.push(pref);
-          }
-        });
-        return {
-          primaryPrefix: prefixes[0] || '',
-          altPrefixes: prefixes.slice(1, 3),
-          last2Set,
-          hasPhone: last2Set.size > 0
-        };
-      }
-
-      function checkBlockedClient(s) {
-        const extra = s && s.additional_fields && typeof s.additional_fields === 'object' ? s.additional_fields : {};
-        const statusText = String(
-          (s && (s.status || s.student_type || s['শিক্ষার্থী ধরণ/স্ট্যাটাস'])) ||
-          extra['শিক্ষার্থী ধরণ/স্ট্যাটাস'] ||
-          extra['স্ট্যাটাস'] ||
-          'সক্রিয়'
-        ).trim();
-        const isBlocked = Boolean(
-          (s && s.is_deleted === true) ||
-          statusText.includes('বহিষ্কৃত') ||
-          statusText.includes('ত্যাগকৃত') ||
-          statusText.includes('বাতিল') ||
-          statusText.includes('নিষ্ক্রিয়') ||
-          statusText.includes('নিষ্ক্রিয়') ||
-          statusText.includes('স্থগিত')
-        );
-        const reason = String(
-          (s && (s.cancel_reason || s.suspended_reason)) ||
-          extra.statusReason ||
-          extra.cancelReason ||
-          extra.suspendedReason ||
-          ''
-        ).trim();
-        return { blocked: isBlocked, statusText, reason };
-      }
-
-      function buildProfilePayloadClient(matchedRow, yearParam, regRaw) {
-        const extra = matchedRow.additional_fields && typeof matchedRow.additional_fields === 'object' ? matchedRow.additional_fields : {};
-        const displayYear = extractStudentYearClient(matchedRow) || yearParam;
-        const studentReg = String(
-          matchedRow.registration_no ||
-          (matchedRow.legacy_id ? String(matchedRow.legacy_id).split('__ay_')[0] : '') ||
-          matchedRow.student_id ||
-          extra['রেজিস্ট্রেশন/আইডি নম্বর'] ||
-          extra['রেজিস্ট্রেশন/আইডি'] ||
-          regRaw
-        ).trim();
-        const rawStatus = String(
-          matchedRow.status || extra['শিক্ষার্থী ধরণ/স্ট্যাটাস'] || extra['স্ট্যাটাস'] || 'সক্রিয়'
-        ).trim();
-        const resolvedStatus = rawStatus.toLowerCase() === 'active' ? 'সক্রিয়' : rawStatus;
-        const blockedCheck = checkBlockedClient(matchedRow);
-
-        if (blockedCheck.blocked) {
-          return {
-            success: true,
-            found: true,
-            verified: true,
-            blocked: true,
-            displayYear,
-            mainStatus: blockedCheck.statusText || 'স্থগিত / বাতিল',
-            subStatus: blockedCheck.reason || 'বিস্তারিত দেখার অনুমতি নেই',
-            student: null
-          };
-        }
-
-        const jamatName = String(
-          matchedRow.full_jamat_name ||
-          matchedRow.jamat_name ||
-          extra['পূর্ণ জামাতের নাম'] ||
-          extra['জামাত/শ্রেণী'] ||
-          extra['জামাত'] ||
-          ''
-        ).trim();
-
-        return {
-          success: true,
-          found: true,
-          verified: true,
-          blocked: false,
-          displayYear,
-          mainStatus: 'বৈধ শিক্ষার্থী',
-          subStatus: jamatName ? (jamatName + ' — আইডি যাচাইকৃত') : 'আইডি যাচাই সম্পন্ন হয়েছে',
-          student: {
-            displayYear,
-            studentName: String(matchedRow.student_name_bn || extra['শিক্ষার্থীর নাম'] || extra.name || ''),
-            studentReg,
-            studentRoll: String(matchedRow.roll_no || extra['রোল নম্বর'] || extra.roll || ''),
-            fatherName: String(matchedRow.father_name_bn || extra['পিতার নাম'] || extra.fatherName || ''),
-            marhalaName: String(matchedRow.marhala_name || matchedRow.marhala_stage || extra['মারহালা'] || extra.marhala || ''),
-            jamatName,
-            somoman: String(matchedRow.somoman || extra['সমমান'] || ''),
-            phoneMother: String(matchedRow.phone_mother || extra['মোবাইল (মা)'] || matchedRow.guardian_phone || extra['অভিভাবকের মোবাইল'] || extra.mobile || ''),
-            phoneFatherBrother: String(matchedRow.phone_father_brother || extra['মোবাইল (বাবা/ভাই)'] || matchedRow.alt_phone || extra['২য় মোবাইল'] || extra['বিকল্প মোবাইল'] || extra.altMobile || ''),
-            birthReg: String(matchedRow.birth_reg_no || extra['জন্ম নিবন্ধন নাম্বার'] || extra['জন্ম নিবন্ধন নম্বর'] || extra['জন্ম নিবন্ধন/NID নং'] || extra.birthReg || ''),
-            dob: String(matchedRow.dob_raw || matchedRow.birth_date || matchedRow.dob || extra['জন্ম তারিখ'] || extra.dob || ''),
-            address: String(matchedRow.full_address || matchedRow.address || matchedRow.present_address || extra['ঠিকানা'] || extra['স্থায়ী ঠিকানা'] || extra.address || ''),
-            blood: String(matchedRow.blood_group || extra['রক্তের গ্রুপ'] || extra.bloodGroup || ''),
-            status: resolvedStatus,
-            photoUrl: String(matchedRow.photo_url || extra.photoUrl || '')
-          }
-        };
-      }
-
-      async function supabaseVerifyFallback(action, payload) {
-        if (action === 'meta') {
-          const [yearsRes, classesRes, brandingRes] = await Promise.all([
-            supabaseGetResult('academic_years?select=id,legacy_id,year_title,is_current,status&order=is_current.desc,year_title.desc'),
-            supabaseGetResult('academic_classes?select=id,name,full_name,is_active&order=created_at.asc&limit=80'),
-            supabaseGetResult('madrasah_branding?select=madrasah_name,address,phone,logo_url&limit=1')
-          ]);
-          const yearsRows = yearsRes.data;
-          const classesRows = classesRes.data;
-          const brandingRow = Array.isArray(brandingRes.data) ? brandingRes.data[0] : null;
-          const years = Array.isArray(yearsRows)
-            ? yearsRows.map((y) => String(y.year_title || '').trim()).filter(Boolean)
-            : [];
-          const currentRow = Array.isArray(yearsRows)
-            ? (yearsRows.find((y) => y.is_current || y.status === 'active') || yearsRows[0])
-            : null;
-          const jamatSeen = new Set();
-          const jamats = [];
-          if (Array.isArray(classesRows)) {
-            classesRows.filter((c) => c && c.is_active !== false).forEach((c) => {
-              const v = normalizeBengaliText(c.full_name || c.name || '');
-              if (v && !jamatSeen.has(v.toLowerCase())) {
-                jamatSeen.add(v.toLowerCase());
-                jamats.push(v);
-              }
-            });
-          }
-          return {
-            ok: Boolean(yearsRes.ok || classesRes.ok),
-            status: yearsRes.ok || classesRes.ok ? 200 : 503,
-            data: {
-              success: Boolean(yearsRes.ok || classesRes.ok),
-              branding: brandingRow ? {
-                madrasahName: String(brandingRow.madrasah_name || '').trim(),
-                address: String(brandingRow.address || '').trim(),
-                phone: String(brandingRow.phone || '').trim(),
-                logoUrl: String(brandingRow.logo_url || '').trim()
-              } : null,
-              years,
-              currentYear: currentRow ? String(currentRow.year_title || '') : '',
-              jamats
-            }
-          };
-        }
-
-        if (action === 'lookup') {
-          const yearParam = String(payload.year || '').trim();
-          const jamatParam = String(payload.jamat || '').trim();
-          const regRaw = String(payload.reg || '').trim();
-          const directLink = payload.directLink === true;
-          const regClean = bnToEnNumber(regRaw).replace(/[%_,()"]/g, '').trim();
-          if ((!directLink && (!yearParam || !jamatParam)) || !regClean) {
-            return { ok: false, status: 400, data: { success: false, found: false, error: 'অনুগ্রহ করে শিক্ষাবর্ষ, জামাত এবং রেজিস্ট্রেশন/আইডি নম্বর দিন।' } };
-          }
-
-          const noZero = regClean.replace(/^0+/, '');
-          const candSet = new Set([regClean, noZero, enToBnNumber(regClean), noZero ? enToBnNumber(noZero) : ''].filter(Boolean));
-          const candidates = Array.from(candSet);
-          const lookupCols = 'id,student_id,legacy_id,registration_no,roll_no,jamat_name,full_jamat_name,academic_year_title,is_deleted,status,student_type,guardian_phone,phone_mother,phone_father_brother,alt_phone,guardian_info';
-          const eqTerms = candidates
-            .map((c) => 'registration_no.eq.' + c + ',student_id.eq.' + c + ',legacy_id.eq.' + c + ',legacy_id.like.' + c + '__ay_%')
-            .join(',');
-
-          let dbRes = await supabaseGetResult('students?select=' + encodeURIComponent(lookupCols) + '&or=' + encodeURIComponent('(' + eqTerms + ')') + '&limit=25');
-          if (!dbRes.ok && (dbRes.status === 401 || dbRes.status === 403)) {
-            const rpcData = await supabaseRpcCall('public_verify_lookup', { p_year: yearParam, p_jamat: jamatParam, p_reg: regRaw });
-            if (rpcData && typeof rpcData === 'object' && 'found' in rpcData) {
-              return { ok: true, status: 200, data: rpcData };
-            }
-          }
-          if (!dbRes.ok) {
-            return {
-              ok: false,
-              status: dbRes.status || 503,
-              data: { success: false, found: false, error: 'ডাটাবেজ সংযোগে সমস্যা হয়েছে। অনুগ্রহ করে ইন্টারনেট সংযোগ পরীক্ষা করে পুনরায় চেষ্টা করুন।' }
-            };
-          }
-
-          let rows = Array.isArray(dbRes.data) ? dbRes.data : [];
-          if (rows.length === 0) {
-            const likeToken = noZero || regClean;
-            const likeTerms = 'registration_no.ilike.*' + likeToken + '*,student_id.ilike.*' + likeToken + '*,legacy_id.ilike.*' + likeToken + '*';
-            const likeRes = await supabaseGetResult('students?select=' + encodeURIComponent(lookupCols) + '&or=' + encodeURIComponent('(' + likeTerms + ')') + '&limit=25');
-            if (!likeRes.ok) {
-              return {
-                ok: false,
-                status: likeRes.status || 503,
-                data: { success: false, found: false, error: 'ডাটাবেজ সংযোগে সমস্যা হয়েছে। পুনরায় চেষ্টা করুন।' }
-              };
-            }
-            rows = Array.isArray(likeRes.data) ? likeRes.data : [];
-          }
-
-          const normalizeJamatCmp = (s) => normalizeBengaliText(s).toLowerCase().replace(/^(জামাতে|জামাত)\s+/u, '').replace(/[\s\-_().,/]+/g, '').trim();
-          const isRegExact = (r) => {
-            if (!r || r.is_deleted === true) return false;
-            const targetLower = regClean.toLowerCase();
-            const targetNoZero = targetLower.replace(/^0+/, '');
-            const vals = [r.registration_no, r.legacy_id ? String(r.legacy_id).split('__ay_')[0] : '', r.student_id]
-              .map((v) => bnToEnNumber(String(v || '')).trim().toLowerCase())
-              .filter(Boolean);
-            return vals.some((v) => v === targetLower || (targetNoZero && v.replace(/^0+/, '') === targetNoZero));
-          };
-          const isJamatMatch = (r) => {
-            const pNorm = normalizeJamatCmp(jamatParam);
-            if (!pNorm) return true;
-            const pCanon = getCanonicalJamatId(jamatParam);
-            const jVals = [r.full_jamat_name, r.jamat_name].filter(Boolean);
-            return jVals.some((jv) => {
-              const jStr = String(jv);
-              const jNorm = normalizeJamatCmp(jStr);
-              if (jNorm === pNorm || jNorm.includes(pNorm) || pNorm.includes(jNorm)) return true;
-              const jCanon = getCanonicalJamatId(jStr);
-              return Boolean(pCanon && jCanon && pCanon === jCanon);
-            });
-          };
-
-          const activeRows = rows.filter((r) => r && r.is_deleted !== true);
-          const rankVerifyRow = (a, b) => {
-            const extraA = a.additional_fields || {};
-            const extraB = b.additional_fields || {};
-            const stA = String(a.status || extraA['স্ট্যাটাস'] || '').toLowerCase();
-            const stB = String(b.status || extraB['স্ট্যাটাস'] || '').toLowerCase();
-            const isBlockedA = stA.includes('বাতিল') || stA.includes('বহিষ্কৃত') || stA.includes('ত্যাগকৃত');
-            const isBlockedB = stB.includes('বাতিল') || stB.includes('বহিষ্কৃত') || stB.includes('ত্যাগকৃত');
-            if (isBlockedA !== isBlockedB) return isBlockedA ? 1 : -1;
-            const updA = new Date(a.updated_at || a.created_at || 0).getTime() || 0;
-            const updB = new Date(b.updated_at || b.created_at || 0).getTime() || 0;
-            return updB - updA;
-          };
-          const regMatched = activeRows.filter(isRegExact).sort(rankVerifyRow);
-          const yearMatched = regMatched.filter((r) => isStudentInYearClient(r, yearParam));
-          const yearAndJamat = yearMatched.filter(isJamatMatch);
-          const emptyYearJamat = regMatched.filter((r) => !extractStudentYearClient(r) && isJamatMatch(r));
-          const matchedRow =
-            yearAndJamat[0] ||
-            (!jamatParam && yearMatched.length > 0 ? yearMatched[0] : null) ||
-            emptyYearJamat[0] ||
-            (directLink ? (yearMatched[0] || regMatched[0]) : null) ||
-            null;
-
-          if (!matchedRow) {
-            return {
-              ok: true,
-              status: 200,
-              data: { success: false, found: false, error: 'প্রদত্ত শিক্ষাবর্ষ, জামাত ও আইডি অনুযায়ী কোনো শিক্ষার্থী পাওয়া যায়নি।' }
-            };
-          }
-
-          if (directLink) {
-            let fullRow = matchedRow;
-            if (matchedRow.id) {
-              const profRes = await supabaseGetResult('students?select=*&id=eq.' + encodeURIComponent(String(matchedRow.id)) + '&limit=1');
-              if (!profRes.ok) {
-                return {
-                  ok: false,
-                  status: profRes.status || 503,
-                  data: { success: false, found: false, error: 'ডাটাবেজ সংযোগে সমস্যা হয়েছে। পুনরায় চেষ্টা করুন।' }
-                };
-              }
-              if (Array.isArray(profRes.data) && profRes.data[0]) {
-                fullRow = profRes.data[0];
-              }
-            }
-            return {
-              ok: true,
-              status: 200,
-              data: buildProfilePayloadClient(fullRow, yearParam || extractStudentYearClient(fullRow), regRaw)
-            };
-          }
-
-          let phoneInfo = extractPhoneDetailsClient(matchedRow);
-          if (!phoneInfo.hasPhone && matchedRow.id) {
-            const extraRows = await supabaseGetJson('students?select=additional_fields&id=eq.' + encodeURIComponent(String(matchedRow.id)) + '&limit=1');
-            if (Array.isArray(extraRows) && extraRows[0]) {
-              matchedRow.additional_fields = extraRows[0].additional_fields;
-              phoneInfo = extractPhoneDetailsClient(matchedRow);
-            }
-          }
-
-          if (!phoneInfo.hasPhone) {
-            return {
-              ok: true,
-              status: 200,
-              data: {
-                success: false,
-                found: true,
-                hasPhone: false,
-                verified: false,
-                challenge: '',
-                primaryPrefix: '',
-                altPrefixes: [],
-                error: 'এই শিক্ষার্থীর প্রোফাইলে অভিভাবকের মোবাইল নম্বর সংরক্ষিত নেই। অনুগ্রহ করে মাদরাসা অফিসে যোগাযোগ করুন।'
-              }
-            };
-          }
-
-          const token = 'sb_' + Math.random().toString(36).slice(2) + '_' + Date.now().toString(36);
-          localLookupSessionStore.set(token, {
-            rowId: String(matchedRow.id),
-            year: yearParam,
-            jamat: jamatParam,
-            reg: regRaw,
-            last2Set: phoneInfo.last2Set,
-            expiresAt: Date.now() + 10 * 60 * 1000
-          });
-
-          return {
-            ok: true,
-            status: 200,
-            data: {
-              success: true,
-              found: true,
-              hasPhone: true,
-              verified: false,
-              challenge: token,
-              primaryPrefix: phoneInfo.primaryPrefix,
-              altPrefixes: phoneInfo.altPrefixes
-            }
-          };
-        }
-
-        if (action === 'profile') {
-          const challenge = String(payload.challenge || '').trim();
-          const last2 = bnToEnNumber(String(payload.last2 || '')).replace(/\D/g, '').slice(-2);
-
-          if (!challenge.startsWith('sb_')) {
-            const rpcProf = await supabaseRpcCall('public_verify_profile', {
-              p_year: payload.year,
-              p_jamat: payload.jamat,
-              p_reg: payload.reg,
-              p_last2: last2,
-              p_challenge: challenge
-            });
-            if (rpcProf && typeof rpcProf === 'object' && 'verified' in rpcProf) {
-              return { ok: true, status: 200, data: rpcProf };
-            }
-          }
-
-          const entry = localLookupSessionStore.get(challenge);
-          if (!entry || entry.expiresAt < Date.now()) {
-            return {
-              ok: false,
-              status: 401,
-              data: { success: false, verified: false, error: 'যাচাই সেশনের মেয়াদ শেষ হয়েছে। অনুগ্রহ করে পুনরায় আইডি যাচাই করুন।' }
-            };
-          }
-
-          const rlKey = entry.rowId;
-          const failState = localVerifyFailureStore.get(rlKey);
-          if (failState && failState.lockedUntil > Date.now()) {
-            const waitMin = Math.max(1, Math.ceil((failState.lockedUntil - Date.now()) / 60000));
-            return {
-              ok: false,
-              status: 429,
-              data: { success: false, verified: false, error: 'অনেকবার ভুল সংখ্যা দেওয়ায় সাময়িক বিরতি দেওয়া হয়েছে। ' + enToBnNumber(String(waitMin)) + ' মিনিট পর চেষ্টা করুন।' }
-            };
-          }
-
-          if (last2.length !== 2 || !entry.last2Set.has(last2)) {
-            const prevCount = failState && failState.lockedUntil <= Date.now() ? failState.count : 0;
-            const nextCount = prevCount + 1;
-            localVerifyFailureStore.set(rlKey, {
-              count: nextCount,
-              lockedUntil: nextCount >= 5 ? Date.now() + 5 * 60 * 1000 : 0
-            });
-            return {
-              ok: true,
-              status: 200,
-              data: { success: false, verified: false, error: 'মোবাইল নম্বরের শেষ ২ সংখ্যা মেলেনি! আবার সঠিক শেষ ২ সংখ্যা দিন।' }
-            };
-          }
-
-          localVerifyFailureStore.delete(rlKey);
-          const profRes = await supabaseGetResult('students?select=*&id=eq.' + encodeURIComponent(entry.rowId) + '&limit=1');
-          if (!profRes.ok) {
-            return {
-              ok: false,
-              status: profRes.status || 503,
-              data: { success: false, verified: false, error: 'ডাটাবেজ থেকে তথ্য লোড করা যায়নি। পুনরায় চেষ্টা করুন।' }
-            };
-          }
-          const matchedRow = Array.isArray(profRes.data) && profRes.data[0] ? profRes.data[0] : null;
-          if (!matchedRow || matchedRow.is_deleted === true) {
-            return { ok: false, status: 404, data: { success: false, verified: false, error: 'শিক্ষার্থীর তথ্য পাওয়া যায়নি।' } };
-          }
-
-          return {
-            ok: true,
-            status: 200,
-            data: buildProfilePayloadClient(matchedRow, payload.year, payload.reg)
-          };
-        }
-
-        return { ok: false, status: 400, data: { success: false, error: 'অবৈধ অনুরোধ।' } };
-      }
-
       async function callVerifyService(action, method, body) {
         const endpointPath = '/api/public/verify/' + action;
+        const attemptBase = async (base, timeoutMs) => {
+          const targetUrl = base + endpointPath;
+          const res = await fetchWithTimeout(targetUrl, {
+            method,
+            headers: method === 'POST' ? { 'Content-Type': 'application/json', 'Accept': 'application/json' } : { 'Accept': 'application/json' },
+            credentials: 'omit',
+            mode: base ? 'cors' : 'same-origin',
+            body: method === 'POST' ? JSON.stringify(body || {}) : undefined
+          }, timeoutMs);
+          const parsed = await parseSafeJsonPayload(res, action);
+          if (!parsed.backendUnavailable && parsed.okJson) {
+            return { matched: true, result: { ok: res.ok, status: res.status, data: parsed.data } };
+          }
+          if (res.status === 429 && parsed.data) {
+            return { matched: true, result: { ok: false, status: 429, data: parsed.data } };
+          }
+          return { matched: false, result: null };
+        };
 
-        if (resolvedVerifyTransport && resolvedVerifyTransport.mode === 'api') {
+        if (resolvedApiBase !== null) {
           try {
-            const targetUrl = resolvedVerifyTransport.baseUrl + endpointPath;
-            const res = await fetchWithTimeout(targetUrl, {
-              method,
-              headers: method === 'POST' ? { 'Content-Type': 'application/json' } : undefined,
-              credentials: resolvedVerifyTransport.baseUrl ? 'omit' : 'same-origin',
-              body: method === 'POST' ? JSON.stringify(body || {}) : undefined
-            }, 6500);
-            const parsed = await parseSafeJsonPayload(res, action);
-            if (!parsed.backendUnavailable && parsed.okJson) {
-              return { ok: res.ok, status: res.status, data: parsed.data };
-            }
+            const fast = await attemptBase(resolvedApiBase, VERIFY_SYSTEM_CONFIG.REQUEST_TIMEOUT_MS);
+            if (fast.matched) return fast.result;
           } catch {}
-          resolvedVerifyTransport = null;
-        }
-
-        if (resolvedVerifyTransport && resolvedVerifyTransport.mode === 'supabase') {
-          return await supabaseVerifyFallback(action, body || {});
+          resolvedApiBase = null;
         }
 
         const candidates = getCandidateApiBases();
         for (let i = 0; i < candidates.length; i++) {
           const base = candidates[i];
           try {
-            const res = await fetchWithTimeout(base + endpointPath, {
-              method,
-              headers: method === 'POST' ? { 'Content-Type': 'application/json' } : undefined,
-              credentials: base ? 'omit' : 'same-origin',
-              body: method === 'POST' ? JSON.stringify(body || {}) : undefined
-            }, 3500);
-            const parsed = await parseSafeJsonPayload(res, action);
-            if (!parsed.backendUnavailable && parsed.okJson) {
-              resolvedVerifyTransport = { mode: 'api', baseUrl: base };
-              return { ok: res.ok, status: res.status, data: parsed.data };
+            const resObj = await attemptBase(base, base === '' ? 3500 : VERIFY_SYSTEM_CONFIG.REQUEST_TIMEOUT_MS);
+            if (resObj.matched) {
+              resolvedApiBase = base;
+              return resObj.result;
             }
           } catch {}
         }
 
-        resolvedVerifyTransport = { mode: 'supabase' };
-        return await supabaseVerifyFallback(action, body || {});
+        return {
+          ok: false,
+          status: 503,
+          data: {
+            success: false,
+            error: 'যাচাই সার্ভারের সাথে সংযোগ স্থাপন করা যায়নি। অনুগ্রহ করে ইন্টারনেট সংযোগ পরীক্ষা করে কিছুক্ষণ পর আবার চেষ্টা করুন।'
+          }
+        };
       }
 
       function showVfError(msg) {
@@ -2287,6 +1732,17 @@
         let branding = null;
 
         try {
+          const cachedRaw = sessionStorage.getItem('verify_meta_cache_v2');
+          if (cachedRaw) {
+            const cached = JSON.parse(cachedRaw);
+            if (cached && cached.exp > Date.now() && Array.isArray(cached.years) && cached.years.length > 0) {
+              applyVerifyMetadata(cached.years, cached.currentYear || currentTitle, cached.jamats || mergedJamats, cached.branding || null);
+              return;
+            }
+          }
+        } catch {}
+
+        try {
           const resp = await callVerifyService('meta', 'GET');
           if (resp && resp.ok && resp.data) {
             const payload = resp.data;
@@ -2300,6 +1756,15 @@
             if (payload && payload.branding) {
               branding = payload.branding;
             }
+            try {
+              sessionStorage.setItem('verify_meta_cache_v2', JSON.stringify({
+                years: yearsList,
+                currentYear: currentTitle,
+                jamats: mergedJamats,
+                branding,
+                exp: Date.now() + VERIFY_SYSTEM_CONFIG.META_CACHE_TTL_MS
+              }));
+            } catch {}
           }
         } catch {}
 
@@ -2423,9 +1888,9 @@
         const eqHTML = somoman ? escapeHtml(somoman) : `<span class="item-value empty">উল্লেখ নেই</span>`;
         const statusLabel = status ? status.split(/[-–—]/)[0].trim() : '';
 
-        const photoUrl = s.photoUrl || '';
-        const avatarHTML = photoUrl
-          ? `<img src="${escapeHtml(photoUrl)}" alt="ছবি" style="width:100%;height:100%;object-fit:cover;border-radius:50%;" onerror="this.outerHTML='<i class=\\'fas fa-user-graduate\\'></i>';">`
+        const safePhotoUrl = sanitizeSafeImageUrl(s.photoUrl || '');
+        const avatarHTML = safePhotoUrl
+          ? `<img src="${escapeHtml(safePhotoUrl)}" alt="ছবি" data-student-photo="1" style="width:100%;height:100%;object-fit:cover;border-radius:50%;">`
           : '<i class="fas fa-user-graduate"></i>';
 
         const fullHTML = `
@@ -2553,6 +2018,16 @@
         `;
 
         infoDiv.innerHTML = fullHTML;
+        const photoImgEl = infoDiv.querySelector('img[data-student-photo="1"]');
+        if (photoImgEl) {
+          photoImgEl.addEventListener('error', function() {
+            const fallbackIcon = document.createElement('i');
+            fallbackIcon.className = 'fas fa-user-graduate';
+            if (photoImgEl.parentNode) {
+              photoImgEl.parentNode.replaceChild(fallbackIcon, photoImgEl);
+            }
+          }, { once: true });
+        }
         setTimeout(function() {
           overlay.classList.remove('active', 'warning');
           try {
@@ -2666,7 +2141,8 @@
         const mySeq = ++lookupSeq;
         showVfError('');
 
-        if (!sel.chosenYear || !sel.chosenJamat || !normalizeRegToken(sel.chosenReg)) {
+        const cleanRegToken = normalizeRegToken(sel.chosenReg);
+        if (!sel.chosenYear || !sel.chosenJamat || !cleanRegToken || cleanRegToken.length < VERIFY_SYSTEM_CONFIG.MIN_REG_CHARS) {
           resetMatchedStudentStep();
           if (sel.chosenReg && !sel.chosenJamat) {
             setLookupStatus('info-state', '<i class="fas fa-circle-info"></i><span>মোবাইল নম্বর প্রিভিউ দেখতে অনুগ্রহ করে জামাত/শ্রেণী নির্বাচন করুন।</span>');
@@ -2674,6 +2150,12 @@
             setLookupStatus('', '');
           }
           return null;
+        }
+
+        const lookupKey = sel.chosenYear + '|' + sel.chosenJamat + '|' + cleanRegToken.toLowerCase();
+        if (lookupKey === lastVerifiedLookupKey && lastVerifiedLookupData) {
+          revealMatchedLookupStep(lastVerifiedLookupData, sel.chosenYear, sel.chosenJamat, sel.chosenReg, focusLast2);
+          return lastVerifiedLookupData;
         }
 
         setLookupStatus('loading-state', '<i class="fas fa-spinner fa-spin"></i><span>সুরক্ষিত সার্ভারে শিক্ষার্থীর তথ্য যাচাই করা হচ্ছে...</span>');
@@ -2686,15 +2168,21 @@
           if (mySeq !== lookupSeq) return null;
           const payload = resp ? resp.data : null;
           if (!resp || !resp.ok || !payload) {
+            lastVerifiedLookupKey = '';
+            lastVerifiedLookupData = null;
             resetMatchedStudentStep();
             setLookupStatus('warn-state', `<i class="fas fa-triangle-exclamation"></i><span>${escapeHtml((payload && payload.error) || 'তথ্য যাচাই করা যায়নি।')}</span>`);
             return null;
           }
           if (!payload.found) {
+            lastVerifiedLookupKey = '';
+            lastVerifiedLookupData = null;
             resetMatchedStudentStep();
             setLookupStatus('warn-state', '<i class="fas fa-triangle-exclamation"></i><span>প্রদত্ত শিক্ষাবর্ষ, জামাত ও আইডি অনুযায়ী কোনো শিক্ষার্থী পাওয়া যায়নি।</span>');
             return null;
           }
+          lastVerifiedLookupKey = lookupKey;
+          lastVerifiedLookupData = payload;
           revealMatchedLookupStep(payload, sel.chosenYear, sel.chosenJamat, sel.chosenReg, focusLast2);
           return payload;
         } catch {
@@ -2784,11 +2272,11 @@
         }, delayMs);
       }
 
-      vfYear.addEventListener('change', function() { scheduleAutoLookup(120, false); });
-      vfYearCustom.addEventListener('input', function() { scheduleAutoLookup(450, false); });
-      vfJamat.addEventListener('change', function() { scheduleAutoLookup(120, Boolean(vfReg.value.trim())); });
-      vfJamatCustom.addEventListener('input', function() { scheduleAutoLookup(450, false); });
-      vfReg.addEventListener('input', function() { scheduleAutoLookup(420, false); });
+      vfYear.addEventListener('change', function() { lastVerifiedLookupKey = ''; scheduleAutoLookup(180, false); });
+      vfYearCustom.addEventListener('input', function() { lastVerifiedLookupKey = ''; scheduleAutoLookup(550, false); });
+      vfJamat.addEventListener('change', function() { lastVerifiedLookupKey = ''; scheduleAutoLookup(180, Boolean(vfReg.value.trim())); });
+      vfJamatCustom.addEventListener('input', function() { lastVerifiedLookupKey = ''; scheduleAutoLookup(550, false); });
+      vfReg.addEventListener('input', function() { lastVerifiedLookupKey = ''; scheduleAutoLookup(550, false); });
       vfReg.addEventListener('keydown', function(e) {
         if (e.key === 'Enter') {
           e.preventDefault();
@@ -2888,8 +2376,15 @@
                 <i class="fas fa-circle-exclamation"></i>
                 <h2>সার্ভার সংযোগে সমস্যা হয়েছে</h2>
                 <p>${escapeHtml((payload && payload.error) || 'অনুগ্রহ করে পুনরায় চেষ্টা করুন।')}</p>
+                <button type="button" id="retryDirectVerifyBtn" class="home-link" style="cursor:pointer;">
+                  <i class="fas fa-rotate-right"></i> পুনরায় চেষ্টা করুন
+                </button>
               </div>
             `;
+            const retryBtn = document.getElementById('retryDirectVerifyBtn');
+            if (retryBtn) {
+              retryBtn.addEventListener('click', function() { verifyDirectLinkStudent(targetYear, targetJamat, targetReg); });
+            }
             return;
           }
           if (!payload || !payload.found) {
@@ -2904,8 +2399,15 @@
               <i class="fas fa-circle-exclamation"></i>
               <h2>সার্ভার সংযোগে সমস্যা হয়েছে</h2>
               <p>অনুগ্রহ করে ইন্টারনেট সংযোগ পরীক্ষা করে পুনরায় চেষ্টা করুন।</p>
+              <button type="button" id="retryDirectVerifyBtn" class="home-link" style="cursor:pointer;">
+                <i class="fas fa-rotate-right"></i> পুনরায় চেষ্টা করুন
+              </button>
             </div>
           `;
+          const retryBtn = document.getElementById('retryDirectVerifyBtn');
+          if (retryBtn) {
+            retryBtn.addEventListener('click', function() { verifyDirectLinkStudent(targetYear, targetJamat, targetReg); });
+          }
         }
       }
 
